@@ -100,18 +100,18 @@ typedef struct LNX_DMN_ProbeList
   LNX_DMN_ProbeNode *last;
 } LNX_DMN_ProbeList;
 
-#define LNX_DMN_Probe_XList             \
-X(InitStart,     2, "init_start")     \
-X(InitComplete,  2, "init_complete")  \
-X(RelocStart,    2, "reloc_start")    \
-X(RelocComplete, 3, "reloc_complete") \
-X(MapStart,      2, "map_start")      \
-X(MapComplete,   3, "map_complete")   \
-X(UnmapStart,    2, "unmap_start")    \
-X(UnmapComplete, 2, "unmap_complete") \
-X(LongJmp,       3, "longjmp")        \
-X(LongJmpTarget, 3, "longjmp_target") \
-X(SetJmp,        3, "setjmp")
+#define LNX_DMN_Probe_XList            \
+ X(InitStart,     2, "init_start")     \
+ X(InitComplete,  2, "init_complete")  \
+ X(RelocStart,    2, "reloc_start")    \
+ X(RelocComplete, 3, "reloc_complete") \
+ X(MapStart,      2, "map_start")      \
+ X(MapComplete,   3, "map_complete")   \
+ X(UnmapStart,    2, "unmap_start")    \
+ X(UnmapComplete, 2, "unmap_complete") \
+ X(LongJmp,       3, "longjmp")        \
+ X(LongJmpTarget, 3, "longjmp_target") \
+ X(SetJmp,        3, "setjmp")
 
 typedef enum
 {
@@ -127,12 +127,16 @@ typedef enum
 
 typedef struct LNX_DMN_Auxv
 {
+  B32 is_64bit;
+  U64 entry;
   U64 base;
+  U64 phdr;
   U64 phnum;
   U64 phent;
   U64 phdr;
   U64 execfn;
   U64 pagesz;
+  String8 platform;
 } LNX_DMN_Auxv;
 
 typedef struct LNX_DMN_DynamicInfo
@@ -294,8 +298,8 @@ typedef struct LNX_DMN_ProcessCtx
   ELF_Class              dl_class;
   HashTable             *loaded_modules_ht;
   LNX_DMN_Probe        **probes;
-  LNX_DMN_ActiveTrap        *first_probe_trap;
-  LNX_DMN_ActiveTrap        *last_probe_trap;
+  LNX_DMN_ActiveTrap    *first_probe_trap;
+  LNX_DMN_ActiveTrap    *last_probe_trap;
   LNX_DMN_Module        *first_module;
   LNX_DMN_Module        *last_module;
   U64                    module_count;
@@ -406,9 +410,9 @@ internal LNX_DMN_ActiveTrap *lnx_dmn_set_trap(Arena *arena, DMN_Trap *trap);
 ////////////////////////////////
 //~ ELF/GNU info
 
-internal Rng1U64             lnx_dmn_compute_image_vrange(int memory_fd, ELF_Class elf_class, U64 rebase, U64 e_phaddr, U64 e_phentsize, U64 e_phnum);
-internal LNX_DMN_DynamicInfo lnx_dmn_dynamic_info_from_memory(int memory_fd, ELF_Class elf_Class, U64 rebase, U64 dynamic_vaddr);
-internal U64                 lnx_dmn_rdebug_vaddr_from_memory(int memory_fd, U64 loader_vaddr, B32 is_rebased);
+internal Rng1U64         lnx_dmn_compute_image_vrange(int memory_fd, ELF_Class elf_class, U64 rebase, U64 e_phaddr, U64 e_phentsize, U64 e_phnum);
+internal MachineOpResult lnx_dmn_read_probes(Arena *arena, ELF_Bin *bin, LNX_DMN_ProbeList *probes_out);
+internal LNX_DMN_Probe * lnx_dmn_probe_copy(Arena *arena, LNX_DMN_Probe *probe);
 
 ////////////////////////////////
 //~ Process Info

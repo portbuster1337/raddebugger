@@ -129,7 +129,7 @@ enum
   ELF_PhdrType_Interp      = 3,
   ELF_PhdrType_Note        = 4,
   ELF_PhdrType_ShLib       = 5,
-  ELF_PhdrType_PHdr        = 6,
+  ELF_PhdrType_Phdr        = 6,
   ELF_PhdrType_Tls         = 7,
   ELF_PhdrType_LoOs        = 0x60000000,
   ELF_PhdrType_HiOs        = 0x6fffffff,
@@ -888,5 +888,7 @@ internal MachineOpResult elf_read_phdr  (MachineOp_MemRead *mem_read, void *mem_
 internal MachineOpResult elf_read_shdr  (MachineOp_MemRead *mem_read, void *mem_read_ud, U64 addr, ELF_Class elf_class, ELF_Shdr64 *shdr_out);
 internal MachineOpResult elf_read_dyn   (MachineOp_MemRead *mem_read, void *mem_read_ud, U64 addr, ELF_Class elf_class, ELF_Dyn64  *dyn_out);
 internal MachineOpResult elf_read_symbol(MachineOp_MemRead *mem_read, void *mem_read_ud, U64 addr, ELF_Class elf_class, ELF_Sym64  *symbol_out);
+
+internal B32 elf_read_ehdr_string(String8 string, ELF_Hdr64 *hdr_out);
 
 #endif // ELF_H

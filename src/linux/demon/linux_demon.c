@@ -204,6 +204,131 @@ lnx_dmn_dl_path_from_pid(Arena *arena, pid_t pid, U64 auxv_base)
   return dl_path;
 }
 
+internal int
+lnx_dmn_is_process_64bit(pid_t pid, B32 *is_64bit_out)
+{
+#if ARCH_X64
+  LNX_DMN_GprsX64 src;
+  int ptrace_result = LNX_RETRY_ON_EINTR(ptrace(PTRACE_GETREGSET, pid, (void *)NT_PRSTATUS, &(struct iovec){ .iov_len = sizeof(src), .iov_base = &src }));
+  if(ptrace_result < 0) { goto exit; }
+
+  // 0x23 -> 32-bit compat/i386 user mode
+  *is_64bit_out = (src.cs == 0x33);
+#else
+# error "TODO: detect process type"
+#endif
+  exit:;
+  return ptrace_result;
+}
+
+internal B32
+lnx_dmn_load_auxv(Arena *arena, pid_t pid, LNX_DMN_Auxv *auxv_out)
+{
+  Temp scratch = scratch_begin(0, 0);
+  
+  // rjf: open aux data
+  String8 auxv_path = str8f(scratch.arena, "/proc/%d/auxv", pid);
+  int auxv_fd = LNX_RETRY_ON_EINTR(open((char *)auxv_path.str, O_RDONLY));
+  if(aux_fd < 0) { goto exit; }
+
+  // pid -> procesms type
+  B32 is_64bit = 0;
+  if(lnx_dmn_is_process_64bit(pid, &is_64bit)) { exit; }
+
+  for (;;) {
+    // read next auxv entry
+    if (is_64bit) {
+      if(read(auxv_fd, &auxv, sizeof(auxv)) != sizeof(auxv)) { break; }
+    } else {
+      ELF_Auxv32 auxv32 = {0};
+      if(read(auxv_fd, &auxv32, sizeof(auxv32)) != sizeof(auxv32)) { break; }
+      auxv = elf_auxv64_from_auxv32(auxv32);
+    }
+
+    // is this last auxv? -> stop
+    if(auxv.a_type == ELF_AuxType_Null) { break; }
+
+    // rjf: fill result
+    switch(auxv.a_type)
+    {
+    default:{}break;
+    case ELF_AuxType_Null: break;
+    case ELF_AuxType_Base:   auxv_out->base   = auxv.a_val; break;
+    case ELF_AuxType_Phnum:  auxv_out->phnum  = auxv.a_val; break;
+    case ELF_AuxType_Phent:  auxv_out->phent  = auxv.a_val; break;
+    case ELF_AuxType_Phdr:   auxv_out->phdr   = auxv.a_val; break;
+    case ELF_AuxType_ExecFn: auxv_out->execfn = auxv.a_val; break;
+    case ELF_AuxType_Pagesz: auxv_out->pagesz = auxv.a_val; break;
+    case ELF_AuxType_Platform: {
+      if(machine_read_cstring_opl(arena, auxv.a_val, auxv.a_val + 128, lnx_dmn_machine_op_mem_read, &auxv_fd, &auxv_out->platform) != MachineOpResult_Ok)
+      {
+        log_user_errorf("ERROR: failed to read AT_PLATFORM from address 0x%llx\n", auxv.a_val);
+      }
+    } break;
+    }
+  }
+
+  // close auxv fd
+  LNX_RETRY_ON_EINTR(close(auxv_fd));
+
+  exit:;
+  scratch_end(scratch);
+  return result;
+}
+
+internal ELF_Bin
+lnx_dmn_elf_from_auxv(int fd, LNX_DMN_Auxv auxv, B32 is_rebased)
+{
+  U64           base_vaddr   = (auxv.phdr & ~(auxv.pagesz-1));
+  U64           rebase       = exe_ehdr.e_type == ELF_Type_Dyn ? base_vaddr : 0;
+
+  ELF_Bin elf     = {0};
+  elf.addr_mode   = ELF_BinAddrMode_Virtual;
+  elf.base        = base_vaddr;
+  elf.is_rebased  = is_rebased;
+  elf.mem_read    = lnx_dmn_machine_op_mem_read;
+  elf.mem_read_ud = 0;
+
+  // detect machine
+  if(str8_match(auxv.platform, str8_lit("x86_64"), StringMatchFlag_CaseInsensitive))
+  {
+    elf.ehdr.e_machine = ELF_MachineKind_X86_64;
+  }
+  else if(str8_match(auxv.platform, str8_lit("aarch64"), StringMatchFlag_CaseInsensitive))
+  {
+    elf.ehdr.e_machine = ELF_MachineKind_AARCH64;
+  }
+  else
+  {
+    log_user_errorf("ERROR: missing AT_PLATFORM\n");
+  }
+  elf.ehdr.e_ident[ELF_Identifier_Class] = auxv.is_64bit ? ELF_Class_64 : ELF_Class_32;
+  elf.ehdr.e_entry = auxv.entry;
+  elf.ehdr.e_phoff = auxv.phdr - base_vaddr;
+  elf.ehdr.e_phnum = auxv.phnum;
+  elf.ehdr.e_phent = auxv.phent;
+
+#if 0
+  {
+    Temp scratch = scratch_begin(0,0);
+
+    ELF_Phdr64Array phdrs = {0};
+    elf_parse_phdrs(scratch.arena, &elf, r1u64(0, max_U16), &phdrs);
+
+    for EachIndex(i, phdrs.count) {
+      if (phdrs.v[i].p_type == ELF_PhdrType_Phdr) {
+        U64 load_bias = auxv.phdr - phdrs.v[i].p_vaddr;
+
+        if (load_bias != 0) {
+        }
+      }
+    }
+
+    scratch_end(scratch);
+  }
+#endif
+}
+
 internal ELF_Hdr64
 lnx_dmn_ehdr_from_pid(pid_t pid)
 {
@@ -339,73 +464,41 @@ lnx_dmn_compute_image_vrange(int memory_fd, ELF_Class elf_class, U64 rebase, U64
   return result;
 }
 
-internal LNX_DMN_ProbeList
-lnx_dmn_read_probes(Arena *arena, int fd, U64 offset, U64 image_base)
+internal MachineOpResult
+lnx_dmn_read_probes(Arena *arena, ELF_Bin *elf, LNX_DMN_ProbeList *probes_out)
 {
   Temp scratch = scratch_begin(&arena, 1);
+
+  MachineOpResult op_result = MachineOpResult_Fail;
   
   LNX_DMN_ProbeList probes = {0};
-  
-  ELF_Hdr64 ehdr = {0};
-  if(elf_read_ehdr(lnx_dmn_machine_op_mem_read, &fd, offset, &ehdr) != MachineOpResult_Ok) { goto exit; }
-  
-  U64        strtab_shdr_offset = offset + ehdr.e_shoff + ehdr.e_shstrndx * ehdr.e_shentsize;
-  ELF_Shdr64 strtab_shdr        = {0};
-  if(elf_read_shdr(lnx_dmn_machine_op_mem_read, &fd, strtab_shdr_offset, ehdr.e_ident[ELF_Identifier_Class], &strtab_shdr) != MachineOpResult_Ok) { goto exit; }
-  
-  B32 found_probes      = 0;
-  B32 found_probes_base = 0;
-  ELF_Shdr64 text_shdr         = {0};
-  ELF_Shdr64 stapsdt_base_shdr = {0};
-  ELF_Shdr64 stapsdt_shdr      = {0};
-  for(U64 shdr_off = offset + ehdr.e_shoff, shdr_opl = shdr_off + ehdr.e_shentsize * ehdr.e_shnum;
-      shdr_off < shdr_opl;
-      shdr_off += ehdr.e_shentsize) {
-    ELF_Shdr64 shdr = {0};
-    if(elf_read_shdr(lnx_dmn_machine_op_mem_read, &fd, shdr_off, ehdr.e_ident[ELF_Identifier_Class], &shdr) != MachineOpResult_Ok) { goto exit; }
-    
-    if(shdr.sh_type == ELF_ShType_Note)
-    {
-      U64     name_offset = offset + strtab_shdr.sh_offset + shdr.sh_name;
-      U64     name_cap    = offset + strtab_shdr.sh_offset + strtab_shdr.sh_size;
-      String8 name        = lnx_dmn_read_string_capped(scratch.arena, fd, name_offset, name_cap);
-      
-      if(str8_match(name, str8_lit(".note.stapsdt"), 0))
-      {
-        stapsdt_shdr = shdr;
-        found_probes = 1;
-      }
-    }
-    else if(shdr.sh_type == ELF_ShType_ProgBits)
-    {
-      U64     name_offset = offset + strtab_shdr.sh_offset + shdr.sh_name;
-      U64     name_cap    = offset + strtab_shdr.sh_offset + strtab_shdr.sh_size;
-      String8 name        = lnx_dmn_read_string_capped(scratch.arena, fd, name_offset, name_cap);
-      
-      if(str8_match(name, str8_lit(".stapsdt.base"), 0))
-      {
-        stapsdt_base_shdr = shdr;
-        found_probes_base = 1;
-      } else if(str8_match(name, str8_lit(".text"), 0))
-      {
-        text_shdr = shdr;
-      }
-    }
-    
-    if(found_probes && found_probes_base) { break; }
+
+  ELF_Shdr64 stapsdt_note_shdr = {0};
+  op_result = elf_find_shdr_by_name(elf, str8_lit(".note.stapsdt"), &stapsdt_note_shdr);
+  if(op_result != MachineOpResult_Ok)
+  {
+    log_user_errorf("ERROR: failed to find .note.stapsdt\n");
+    goto exit;
   }
-  
-  if(!found_probes || !found_probes_base) { goto exit; }
-  
-  U64 probes_base = stapsdt_base_shdr.sh_addr;
-  
-  Rng1U64  note_range     = shift_1u64(r1u64(stapsdt_shdr.sh_offset, stapsdt_shdr.sh_offset + stapsdt_shdr.sh_size), offset);
-  void    *raw_note       = push_array(arena, U8, stapsdt_shdr.sh_size);
-  U64      note_read_size = lnx_dmn_read(fd, note_range, raw_note);
-  if(note_read_size != dim_1u64(note_range)) { goto exit; }
-  
-  Arch         arch = arch_from_elf_machine(ehdr.e_machine);
-  ELF_NoteList note = elf_parse_note(scratch.arena, str8(raw_note, dim_1u64(note_range)), ehdr.e_ident[ELF_Identifier_Class], ehdr.e_machine);
+
+  ELF_Shdr64 stapsdt_base_shdr = {0};
+  op_result = elf_find_shdr_by_name(elf, str8_lit(".stapsdt.base"), &stapsdt_base_shdr);
+  if(op_result != MachineOpResult_Ok)
+  {
+    log_user_errorf("ERROR: failed to find .stapsdt.base\n");
+    goto exit;
+  }
+
+  String8 raw_note = {0};
+  op_result = elf_parse_shdr_data(scratch.arena, elf, &stapsdt_note_shdr, &raw_note);
+  if(op_result != MachineOpResult_Ok)
+  {
+    log_user_errorf("ERROR: failed to read .note.stapsdt\n");
+    goto exit;
+  }
+
+  Arch         arch = arch_from_elf_machine(elf->ehdr.e_machine);
+  ELF_NoteList note = elf_parse_note(scratch.arena, elf->ehdr, raw_note);
   
   for EachNode(n, ELF_NoteNode, note.first)
   {
@@ -416,7 +509,7 @@ lnx_dmn_read_probes(Arena *arena, int fd, U64 offset, U64 image_base)
     LNX_DMN_Probe probe = {0};
     {
       U64 cursor    = 0;
-      U64 addr_size = ehdr.e_ident[ELF_Identifier_Class] == ELF_Class_64 ? 8 : 4;
+      U64 addr_size = ELF_HdrIs64Bit(elf->ehdr.e_ident) ? 8 : 4;
       
       U64 pc = 0;
       U64 pc_size = str8_deserial_read(note->desc, cursor, &pc, addr_size, addr_size);
@@ -445,7 +538,7 @@ lnx_dmn_read_probes(Arena *arena, int fd, U64 offset, U64 image_base)
       cursor += args.size + 1;
       if (cursor > note->desc.size) { goto exit; }
       
-      U64 probe_rebase = image_base + (base_addr - probes_base);
+      U64 probe_rebase = elf->base + (base_addr - stapsdt_base_shdr.sh_addr);
       
       probe.provider  = provider;
       probe.name      = name;
@@ -459,10 +552,24 @@ lnx_dmn_read_probes(Arena *arena, int fd, U64 offset, U64 image_base)
     SLLQueuePush(probes.first, probes.last, n);
     probes.count += 1;
   }
+
+  *probes_out = probes;
   
   exit:;
   scratch_end(scratch);
-  return probes;
+  return op_result;
+}
+
+internal LNX_DMN_Probe *
+lnx_dmn_probe_copy(Arena *arena, LNX_DMN_Probe *src)
+{
+  LNX_DMN_Probe *dst = push_array(arena, LNX_DMN_Probe, 1);
+  dst->provider    = str8_copy(arena, src->provider);
+  dst->name        = str8_copy(arena, src->name);
+  dst->args_string = str8_copy(arena, src->args_string);
+  dst->args        = stap_arg_array_copy(arena, src->args);
+  dst->semaphore   = src->semaphore;
+  return dst;
 }
 
 internal
@@ -525,35 +632,49 @@ lnx_dmn_process_alloc(pid_t pid, LNX_DMN_ProcessState state, LNX_DMN_Process *pa
 internal LNX_DMN_ProcessCtx *
 lnx_dmn_process_ctx_alloc(LNX_DMN_Process *process, B32 is_rebased)
 {
-  LNX_DMN_ProcessCtx *ctx = &lnx_dmn_entity_alloc(LNX_DMN_EntityKind_ProcessCtx)->process_ctx;
-  
-  ELF_Hdr64     exe_ehdr     = lnx_dmn_ehdr_from_pid(process->pid);
-  LNX_DMN_Auxv  auxv         = lnx_dmn_auxv_from_pid(process->pid, exe_ehdr.e_ident[ELF_Identifier_Class]);
-  Arch          arch         = arch_from_elf_machine(exe_ehdr.e_machine);
-  U64           base_vaddr   = (auxv.phdr & ~(auxv.pagesz-1));
-  U64           rebase       = exe_ehdr.e_type == ELF_Type_Dyn ? base_vaddr : 0;
-  Rng1U64       image_vrange = lnx_dmn_compute_image_vrange(process->fd, exe_ehdr.e_ident[ELF_Identifier_Class], rebase, auxv.phdr, auxv.phent, auxv.phnum);
-  Arena        *ctx_arena    = arena_alloc();
+  Temp scratch = scratch_begin(0, 0);
 
+  // pid -> auxv
+  LNX_DMN_Auxv auxv = {0};
+  if( ! lnx_dmn_load_auxv(process->pid, &auxv))
+  {
+    log_user_errorf("ERROR: failed to load AUXV from pid %d\n", process->pid);
+    goto exit;
+  }
+
+  // auxv -> ELF
+  ELF_Bin elf = lnx_dmn_elf_from_auxv(auxv, is_rebased);
+
+  // read program headers
+  ELF_Phdr64Array phdrs = {0};
+  if (elf_parse_phdrs(scratch.arena, &elf, &phdrs) != MachineOpResult_Ok)
+  {
+    log_user_errorf("ERROR: failed to read exe program headers (pid %d)\n", process->pid);
+    goto exit;
+  }
+
+  // load DL ELF
+  ELF_Bin dl_elf_virt = {0};
+  if(elf_load_virtual(lnx_dmn_machine_op_mem_read, &process->fd, auxv.base, is_rebased, &dl_elf_virt) != MachineOpResult_Ok)
+  {
+    log_user_errorf("ERROR: failed to parse DL ELF (loader base 0x%llx)\n", auxv.base);
+    goto exit;
+  }
+
+  // DL ELF -> rendezvous address
   U64 rdebug_vaddr = 0;
-  if(elf_find_rdebug_vaddr(auxv.base, is_rebased, lnx_dmn_machine_op_mem_read, &process->fd, &rdebug_vaddr) != MachineOpResult_Ok)
+  if(elf_find_rdebug_vaddr(&dl_elf_virt, &rdebug_vaddr) != MachineOpResult_Ok)
   {
     log_user_errorf("ERROR: failed to resolve DL _r_debug symbol (loader base 0x%llx)\n", auxv.base);
     goto exit;
   }
   
-  ELF_Class dl_class;
-  {
-    ELF_Hdr64 ehdr = {0};
-    if(elf_read_ehdr(lnx_dmn_machine_op_mem_read, &process->fd, auxv.base, &ehdr) != MachineOpResult_Ok) { Assert(0 && "failed to read interp's header"); }
-    dl_class = ehdr.e_ident[ELF_Identifier_Class];
-  }
-  
-  // query xsave layout
+  // query xsave
+#if ARCH_X64
   U64             xcr0         = 0;
   U64             xsave_size   = 0;
   X64_XSaveLayout xsave_layout = {0};
-  if(arch == Arch_x64)
+  if(elf.ehdr.e_machine == ELF_MachineKind_X86_64)
   {
     X64_XSave xsave = {0};
     if(LNX_RETRY_ON_EINTR(ptrace(PTRACE_GETREGSET, process->pid, (void *)NT_X86_XSTATE, &(struct iovec){.iov_base = &xsave, .iov_len = sizeof(xsave) }) >= 0))
@@ -564,56 +685,70 @@ lnx_dmn_process_ctx_alloc(LNX_DMN_Process *process, B32 is_rebased)
       xsave_size   = x64_get_xsave_size();
       xsave_layout = x64_get_xsave_layout(xcr0);
     }
-    else { Assert(0 && "failed to get xstate"); }
+    else
+    {
+      log_user_errorf("ERROR: failed to read XSave from pid %d (keep going -- not fatal)\n", process->pid);
+    }
   }
-  
-  // gather probes
-  LNX_DMN_Probe **known_probes = push_array(ctx_arena, LNX_DMN_Probe *, LNX_DMN_ProbeType_Count);
+#endif
+
+  // load DL from file because STAP notes do not have SHF_ALLOC
+  String8 dl_path     = lnx_dmn_dl_path_from_pid(scratch.arena, process->pid, auxv.base);
+  String8 dl_data     = data_from_file_path(scratch.arena, dl_path);
+  ELF_Bin dl_elf_file = {0};
+  if(elf_load_file(dl_data, &dl_elf_file) != MachineOpResult_Ok)
   {
-    Temp scratch = scratch_begin(0, 0);
-    
-    String8 dl_path = lnx_dmn_dl_path_from_pid(scratch.arena, process->pid, auxv.base);
-    int dl_fd = LNX_RETRY_ON_EINTR(open((char *)dl_path.str, O_RDONLY));
-    
-    LNX_DMN_ProbeList probes = {0};
-    if(dl_fd >= 0)
-    {
-      probes = lnx_dmn_read_probes(ctx_arena, dl_fd, 0, auxv.base);
-      LNX_RETRY_ON_EINTR(close(dl_fd));
-    }
-    
-    for EachNode(n, LNX_DMN_ProbeNode, probes.first)
-    {
-      LNX_DMN_Probe *p = &n->v;
-      if(str8_match(p->provider, str8_lit("rtld"), 0))
-      {
-#define X(_N,_A,_S) if(str8_match(p->name, str8_lit(_S), 0)) { AssertAlways(p->args.count == _A); known_probes[LNX_DMN_ProbeType_##_N] = p; continue ; }
-        LNX_DMN_Probe_XList
-#undef X
-      }
-    }
-    
-    scratch_end(scratch);
+    log_user_errorf("ERROR: failed to load DL ELF from file path %S\n", dl_path);
+    goto exit;
   }
-  
+
+  // read probes
+  LNX_DMN_ProbeList probes = {0};
+  if(lnx_dmn_read_probes(scratch.arena, &dl_elf_file, &probes) != MachineOpResult_Ok)
+  {
+    log_user_errorf("ERROR: failed to read DL probes (%S)\n", dl_path);
+    goto exit;
+  }
+
   ctx = &lnx_dmn_entity_alloc(LNX_DMN_EntityKind_ProcessCtx)->process_ctx;
   ctx->arena             = arena_alloc();
-  ctx->arch              = arch;
+  ctx->arch              = arch_from_elf_machine(elf.ehdr.e_machine);
   ctx->rdebug_vaddr      = rdebug_vaddr;
-  ctx->dl_class          = dl_class;
-  ctx->loaded_modules_ht = hash_table_init(ctx_arena, 0x1000);
-  ctx->probes            = known_probes;
-  ctx->xcr0              = xcr0;
-  ctx->xsave_size        = Max(xsave_size, sizeof(X64_XSave));
-  ctx->xsave_layout      = xsave_layout;
+  ctx->loaded_modules_ht = hash_table_init(ctx->arena, 0x1000);
+  ctx->dl_class          = dl_elf_virt.ehdr.e_ident[ELF_Identifier_Class];
+  
+  // gather probes we need
+  ctx->known_probes = push_array(ctx->arena, LNX_DMN_Probe *, LNX_DMN_ProbeType_Count);
+  for EachNode(n, LNX_DMN_ProbeNode, probes.first)
+  {
+    LNX_DMN_Probe *p = &n->v;
+    if(str8_match(p->provider, str8_lit("rtld"), 0))
+    {
+       #define X(_N,_A,_S) if(str8_match(p->name, str8_lit(_S), 0)) { AssertAlways(p->args.count == _A); ctx->known_probes[LNX_DMN_ProbeType_##_N] = lnx_dmn_probe_copy(arena, p); continue ; }
+       LNX_DMN_Probe_XList
+       #undef X
+    }
+  }
+
+#if ARCH_X64
+  ctx->xcr0         = xcr0;
+  ctx->xsave_size   = Max(xsave_size, sizeof(X64_XSave));
+  ctx->xsave_layout = xsave_layout;
+#endif
   
   // create main module
   LNX_DMN_Module *main_module = lnx_dmn_module_alloc(ctx, process->fd, base_vaddr, auxv.execfn, 1, 1);
+  if(main_module == 0)
+  {
+    log_user_errorf("ERROR: failed to create main module for pid %d\n", pid);
+  }
   
   // glibc has a shortcut mapping for the main module
   hash_table_push_u64_raw(ctx->arena, ctx->loaded_modules_ht, 0, main_module);
-  
+
+  log_infof("[Linux-Demon] process created from pid %d\n", pid);
   exit:;
+  scratch_end(scratch);
   return ctx;
 }
 

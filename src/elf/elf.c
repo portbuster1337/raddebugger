@@ -325,6 +325,12 @@ elf_read_symbol(MachineOp_MemRead *mem_read, void *mem_read_ud, U64 addr, ELF_Cl
   return result;
 }
 
+internal B32
+elf_read_ehdr_string(String8 string, ELF_Hdr64 *hdr_out)
+{
+  return elf_read_ehdr(machine_op_read_string, &string, 0, hdr_out);
+}
+
 internal ELF_DynTagValueKind
 elf_value_kind_from_dyn_tag(U64 tag)
 {
